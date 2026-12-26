@@ -2,7 +2,82 @@
 import { useEffect, useState } from "react";
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || "";
-const DASHBOARD_REFRESH_MS = 750;
+const DEMO_MODE = import.meta.env.VITE_DEMO_MODE === "true";
+const DASHBOARD_REFRESH_MS = DEMO_MODE ? 1400 : 750;
+
+const DEMO_PROTOCOLS = ["HTTPS", "TCP", "DNS", "UDP", "ICMP", "ARP"];
+const DEMO_HOSTS = ["192.168.1.14", "192.168.1.22", "192.168.1.1", "142.250.195.46", "1.1.1.1", "104.21.44.18", "13.107.42.14"];
+
+function createDemoState() {
+  const now = new Date();
+  const packets = [];
+  for (let i = 0; i < 18; i += 1) {
+    packets.push(makeDemoPacket(new Date(now.getTime() - (18 - i) * 1600)));
+  }
+  return {
+    running: true,
+    requested_mode: "demo",
+    capture_mode: "demo",
+    started_at: new Date(now.getTime() - 45000).toISOString(),
+    local_addresses: ["192.168.1.14", "127.0.0.1"],
+    notices: ["Browser Demo Mode: simulated packet metadata (no live OS capture)"],
+    packets,
+    total_packets: 148,
+    total_bytes: 184320
+  };
+}
+
+function makeDemoPacket(ts = new Date()) {
+  const protocol = DEMO_PROTOCOLS[Math.floor(Math.random() * DEMO_PROTOCOLS.length)];
+  const direction = Math.random() > 0.45 ? "inbound" : "outbound";
+  const srcHost = direction === "outbound" ? "192.168.1.14" : DEMO_HOSTS[Math.floor(Math.random() * DEMO_HOSTS.length)];
+  const dstHost = direction === "inbound" ? "192.168.1.14" : DEMO_HOSTS[Math.floor(Math.random() * DEMO_HOSTS.length)];
+  const portByProto = { HTTPS: 443, TCP: 80, DNS: 53, UDP: 5353, ICMP: null, ARP: null };
+  const port = portByProto[protocol];
+  return {
+    timestamp: ts.toISOString(),
+    direction,
+    protocol,
+    source: srcHost,
+    source_port: direction === "outbound" && port ? 49152 + Math.floor(Math.random() * 10000) : port,
+    destination: dstHost,
+    destination_port: direction === "inbound" && port ? 49152 + Math.floor(Math.random() * 10000) : port,
+    size: 64 + Math.floor(Math.random() * 1380)
+  };
+}
+
+function buildDemoPayload(state) {
+  const protocolCounts = new Map();
+  const directionCounts = new Map();
+  const talkerCounts = new Map();
+  for (const pkt of state.packets) {
+    protocolCounts.set(pkt.protocol, (protocolCounts.get(pkt.protocol) || 0) + 1);
+    directionCounts.set(pkt.direction, (directionCounts.get(pkt.direction) || 0) + 1);
+    talkerCounts.set(pkt.source, (talkerCounts.get(pkt.source) || 0) + 1);
+  }
+  const toSorted = (map) => Array.from(map.entries()).map(([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count);
+  return {
+    status: {
+      running: state.running,
+      capture_mode: state.capture_mode,
+      requested_mode: state.requested_mode,
+      local_addresses: state.local_addresses,
+      started_at: state.started_at,
+      notices: state.notices
+    },
+    overview: {
+      summary: {
+        total_packets: state.total_packets,
+        total_bytes: state.total_bytes,
+        packets_last_minute: Math.min(state.packets.length * 4, state.total_packets)
+      },
+      protocol_breakdown: toSorted(protocolCounts),
+      direction_breakdown: toSorted(directionCounts),
+      top_talkers: toSorted(talkerCounts).slice(0, 5),
+      recent_packets: [...state.packets].reverse().slice(0, 40)
+    }
+  };
+}
 
 const numberFormatter = new Intl.NumberFormat("en-US");
 
@@ -77,8 +152,18 @@ function App() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [demoState] = useState(() => (DEMO_MODE ? createDemoState() : null));
 
   async function loadDashboard() {
+    if (DEMO_MODE && demoState) {
+      const payload = buildDemoPayload(demoState);
+      setStatus(payload.status);
+      setOverview(payload.overview);
+      setError("");
+      setLoading(false);
+      return;
+    }
+
     try {
       const response = await fetch(`${apiBase}/api/dashboard`, {
         cache: "no-store",
@@ -104,6 +189,23 @@ function App() {
     let cancelled = false;
 
     async function refreshDashboard() {
+      if (DEMO_MODE && demoState) {
+        if (demoState.running) {
+          const pkt = makeDemoPacket();
+          demoState.packets = [...demoState.packets.slice(-39), pkt];
+          demoState.total_packets += 1;
+          demoState.total_bytes += pkt.size;
+        }
+        if (!cancelled) {
+          const payload = buildDemoPayload(demoState);
+          setStatus(payload.status);
+          setOverview(payload.overview);
+          setError("");
+          setLoading(false);
+        }
+        return;
+      }
+
       try {
         const response = await fetch(`${apiBase}/api/dashboard`, {
           cache: "no-store",
@@ -136,9 +238,15 @@ function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [demoState]);
 
   async function setCaptureState(action) {
+    if (DEMO_MODE && demoState) {
+      demoState.running = action === "start";
+      await loadDashboard();
+      return;
+    }
+
     setBusy(true);
 
     try {
@@ -160,6 +268,17 @@ function App() {
   }
 
   async function setCaptureMode(mode) {
+    if (DEMO_MODE && demoState) {
+      demoState.requested_mode = mode;
+      demoState.capture_mode = "demo";
+      demoState.notices =
+        mode === "live"
+          ? ["Live OS packet capture requires the Python backend on localhost:8000; continuing with simulated demo traffic."]
+          : ["Browser Demo Mode: simulated packet metadata (no live OS capture)"];
+      await loadDashboard();
+      return;
+    }
+
     setBusy(true);
 
     try {
